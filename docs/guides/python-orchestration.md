@@ -95,7 +95,35 @@ are application decisions.
 
 ## Run independent calls concurrently
 
-The synchronous API composes with standard executors:
+The async API composes with `asyncio.TaskGroup`:
+
+```python
+import asyncio
+
+from pilota import agent_async
+
+
+async def create_plan(request: str) -> Plan:
+    return await agent_async(
+        "Plan the requested change",
+        model=model,
+        context={"request": request},
+        returns=Plan,
+    )
+
+
+async def create_plans(requests: list[str]) -> list[Plan]:
+    async with asyncio.TaskGroup() as group:
+        tasks = [group.create_task(create_plan(request)) for request in requests]
+    return [task.result() for task in tasks]
+```
+
+Each call receives its own execution ID, limits, trace, and workspace snapshot. Cancellation uses
+ordinary asyncio task cancellation. Native async model, tool, resource, and human operations are
+cancelled while being awaited. A sync-only component is run in a worker thread; Python cannot
+safely stop that function once it has started, so cancellation waits for it before returning.
+
+The synchronous API still composes with standard executors:
 
 ```python
 from concurrent.futures import ThreadPoolExecutor
@@ -108,6 +136,38 @@ with ThreadPoolExecutor(max_workers=3) as pool:
 
 Each call receives its own execution ID, limits, trace, and workspace snapshot. Do not share a
 mutable workspace between concurrent executions unless your application provides synchronization.
+
+## Call an agent from an async HTTP endpoint
+
+`agent_async(...)` has the same parameters and result as `agent(...)`, so an endpoint does not need
+to translate between APIs:
+
+```python
+from fastapi import FastAPI
+from pydantic import BaseModel
+
+from pilota import agent_async
+
+app = FastAPI()
+
+
+class PlanRequest(BaseModel):
+    request: str
+
+
+@app.post("/plans")
+async def create_plan_endpoint(body: PlanRequest) -> Plan:
+    return await agent_async(
+        "Plan the requested change",
+        model=model,
+        context={"request": body.request},
+        returns=Plan,
+    )
+```
+
+Components may implement either their sync or async operation. Both agent facades accept either
+form and adapt the non-native direction automatically. Implementing both is an optional
+optimization for components that have efficient implementations in both modes.
 
 ## Make memory application data
 

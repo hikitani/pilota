@@ -45,3 +45,14 @@ class Tool(Protocol):
     def spec(self) -> ToolSpec: ...
 
     def invoke(self, arguments: Mapping[str, Any], context: ToolContext) -> Any: ...
+
+
+class AsyncTool(Protocol):
+    @property
+    def spec(self) -> ToolSpec: ...
+
+    async def invoke_async(
+        self,
+        arguments: Mapping[str, Any],
+        context: ToolContext,
+    ) -> Any: ...

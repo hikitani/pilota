@@ -1,8 +1,8 @@
 """Programmable AI agents as ordinary Python expressions."""
 
-from pilota.api import agent
-from pilota.execution import run_agent
-from pilota.human import Answer, Human, NoHuman, Question, TerminalHuman
+from pilota.api import agent, agent_async
+from pilota.execution import run_agent, run_agent_async
+from pilota.human import Answer, AsyncHuman, Human, NoHuman, Question, TerminalHuman
 from pilota.instructions import Instruction, InstructionFile
 from pilota.journal import Journal
 from pilota.models import (
@@ -18,9 +18,9 @@ from pilota.models import (
     Usage,
 )
 from pilota.progress import TerminalProgress
-from pilota.providers import Model, ScriptedModel
-from pilota.resources import DirectoryResource, Resource, ResourceOperation
-from pilota.tools import AskHuman, Editor, Shell
+from pilota.providers import AsyncModel, Model, ScriptedModel
+from pilota.resources import AsyncResource, DirectoryResource, Resource, ResourceOperation
+from pilota.tools import AskHuman, AsyncTool, Editor, Shell
 from pilota.tracing import ProgressCallback
 from pilota.workspaces import DirectoryWorkspace, InMemoryWorkspace
 
@@ -31,6 +31,10 @@ __all__ = [
     "Answer",
     "Artifact",
     "AskHuman",
+    "AsyncHuman",
+    "AsyncModel",
+    "AsyncResource",
+    "AsyncTool",
     "DirectoryResource",
     "DirectoryWorkspace",
     "Editor",
@@ -58,5 +62,7 @@ __all__ = [
     "TraceEvent",
     "Usage",
     "agent",
+    "agent_async",
     "run_agent",
+    "run_agent_async",
 ]

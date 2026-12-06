@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from collections.abc import Callable, Mapping
+from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from threading import local
-from typing import Any, Protocol, TextIO
+from typing import Any, Protocol, TextIO, cast
 
 from pilota.errors import JournalError, ToolError
 from pilota.journal import active_journal, fingerprint
 
-_journal_state = local()
+_journal_bypass: ContextVar[bool] = ContextVar("pilota_human_journal_bypass", default=False)
 
 
 @dataclass(frozen=True)
@@ -46,6 +48,12 @@ class Human(Protocol):
     """A synchronous interface for asking a person a question."""
 
     def ask(self, question: Question) -> Answer: ...
+
+
+class AsyncHuman(Protocol):
+    """An asynchronous interface for asking a person a question."""
+
+    async def ask_async(self, question: Question) -> Answer: ...
 
 
 class TerminalHuman:
@@ -136,13 +144,38 @@ def ask_human(
     """Ask any Human while honoring the active workflow journal."""
 
     def ask_live() -> Answer:
-        _journal_state.bypass = True
+        token = _journal_bypass.set(True)
         try:
             return human.ask(question)
         finally:
-            _journal_state.bypass = False
+            _journal_bypass.reset(token)
 
     return _journal_answer(question, ask_live, record=record)
+
+
+async def ask_human_async(
+    human: Human | AsyncHuman,
+    question: Question,
+    *,
+    record: Callable[[str, Mapping[str, Any]], None] | None = None,
+) -> Answer:
+    async def ask_live() -> Answer:
+        token = _journal_bypass.set(True)
+        try:
+            ask_async = getattr(human, "ask_async", None)
+            if callable(ask_async):
+                return await cast(AsyncHuman, human).ask_async(question)
+            task = asyncio.create_task(asyncio.to_thread(cast(Human, human).ask, question))
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                with suppress(BaseException):
+                    await task
+                raise
+        finally:
+            _journal_bypass.reset(token)
+
+    return await _journal_answer_async(question, ask_live, record=record)
 
 
 def _journal_answer(
@@ -152,7 +185,7 @@ def _journal_answer(
     record: Callable[[str, Mapping[str, Any]], None] | None = None,
 ) -> Answer:
     journal = active_journal()
-    if journal is None or getattr(_journal_state, "bypass", False):
+    if journal is None or _journal_bypass.get():
         return _checked_answer(ask_live())
     if question.sensitive:
         journal.mark_sensitive()
@@ -180,6 +213,44 @@ def _journal_answer(
     with journal.operation(call):
         answer = _checked_answer(ask_live())
     journal.complete(call, _encode_answer(answer))
+    return answer
+
+
+async def _journal_answer_async(
+    question: Question,
+    ask_live: Callable[[], Any],
+    *,
+    record: Callable[[str, Mapping[str, Any]], None] | None = None,
+) -> Answer:
+    journal = active_journal()
+    if journal is None or _journal_bypass.get():
+        return _checked_answer(await ask_live())
+    if question.sensitive:
+        journal.mark_sensitive()
+        return _checked_answer(await ask_live())
+
+    question_fingerprint = fingerprint(
+        {
+            "text": question.text,
+            "options": question.options,
+            "multiple": question.multiple,
+            "why": question.why,
+            "attachments": [str(path) for path in question.attachments],
+            "sensitive": question.sensitive,
+        }
+    )
+    call = await journal.begin_async("human", question_fingerprint)
+    if call.replayed is not None:
+        answer = _decode_answer(call.replayed)
+        if record is not None:
+            record("journal.replayed", {"kind": "human"})
+        return answer
+    if call.replay_ended and record is not None:
+        record("journal.replay_completed", {"reason": "journal_exhausted_or_changed"})
+
+    with journal.operation(call):
+        answer = _checked_answer(await ask_live())
+    await journal.complete_async(call, _encode_answer(answer))
     return answer
 
 

@@ -7,7 +7,11 @@ part.
 
 ::: pilota.api.agent
 
+::: pilota.api.agent_async
+
 ::: pilota.execution.run_agent
+
+::: pilota.execution.run_agent_async
 
 ## Models and execution records
 
@@ -47,6 +51,8 @@ part.
 
 ::: pilota.providers.Model
 
+::: pilota.providers.AsyncModel
+
 ::: pilota.providers.ScriptedModel
 
 ::: pilota.providers.openrouter.OpenRouterModel
@@ -65,6 +71,8 @@ part.
 
 ::: pilota.human.Human
 
+::: pilota.human.AsyncHuman
+
 ::: pilota.human.TerminalHuman
 
 ::: pilota.human.NoHuman
@@ -73,6 +81,8 @@ part.
 
 ::: pilota.resources.Resource
 
+::: pilota.resources.AsyncResource
+
 ::: pilota.resources.ResourceOperation
 
 ::: pilota.resources.DirectoryResource
@@ -80,6 +90,8 @@ part.
 ## Tools
 
 ::: pilota.tools.Tool
+
+::: pilota.tools.AsyncTool
 
 ::: pilota.tools.ToolContext
 

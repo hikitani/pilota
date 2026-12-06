@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import asyncio
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from threading import Event
 from time import monotonic
-from typing import Any, Never, TypeVar
+from typing import Any, Never, ParamSpec, TypeVar, cast
 from uuid import uuid4
 
 from pilota.errors import (
@@ -34,25 +37,59 @@ from pilota.models import (
     ToolCall,
     Usage,
 )
-from pilota.providers import Model
-from pilota.resources import Resource
+from pilota.providers import AsyncModel, Model
+from pilota.resources import AsyncResource, Resource
 from pilota.resources.base import resource_tools
 from pilota.results import ResultCodec
-from pilota.tools import Tool, ToolContext, WorkspaceHandle
+from pilota.tools import AsyncTool, Tool, ToolContext, WorkspaceHandle
 from pilota.tracing import ProgressCallback, TraceRecorder
 
 T = TypeVar("T")
+P = ParamSpec("P")
+R = TypeVar("R")
+ModelInput = Model | AsyncModel
+ToolInput = Tool | AsyncTool
+ResourceInput = Resource | AsyncResource
+
+
+@dataclass(frozen=True)
+class _ModelEffect:
+    model: ModelInput
+    request: ModelRequest
+
+
+@dataclass(frozen=True)
+class _ToolEffect:
+    tool: ToolInput
+    arguments: Mapping[str, Any]
+    context: ToolContext
+
+
+_Effect = _ModelEffect | _ToolEffect
+
+
+class _WallTimeExpired(Exception):
+    pass
+
+
+@dataclass
+class _FlowDiagnostics:
+    execution_id: str | None = None
+    recorder: TraceRecorder | None = None
+    workspace: WorkspaceHandle | None = None
+    workspace_snapshot: Mapping[str, str] | None = None
+    deadline: float | None = None
 
 
 def run_agent(
     task: str,
     *,
-    model: Model,
+    model: ModelInput,
     returns: type[T],
     context: Mapping[str, Any] | None = None,
-    resources: Mapping[str, Resource] | None = None,
+    resources: Mapping[str, ResourceInput] | None = None,
     instructions: Sequence[InstructionInput] | None = None,
-    tools: Sequence[Tool] | None = None,
+    tools: Sequence[ToolInput] | None = None,
     workspace: WorkspaceHandle | None = None,
     limits: Limits | None = None,
     cancel_event: Event | None = None,
@@ -156,15 +193,142 @@ def run_agent(
     return execution
 
 
+async def run_agent_async(
+    task: str,
+    *,
+    model: ModelInput,
+    returns: type[T],
+    context: Mapping[str, Any] | None = None,
+    resources: Mapping[str, ResourceInput] | None = None,
+    instructions: Sequence[InstructionInput] | None = None,
+    tools: Sequence[ToolInput] | None = None,
+    workspace: WorkspaceHandle | None = None,
+    limits: Limits | None = None,
+    cancel_event: Event | None = None,
+    progress: ProgressCallback | None = None,
+) -> Execution[T]:
+    journal = active_journal()
+    if journal is None:
+        return await _run_agent_live_async(
+            task,
+            model=model,
+            returns=returns,
+            context=context,
+            resources=resources,
+            instructions=instructions,
+            tools=tools,
+            workspace=workspace,
+            limits=limits,
+            cancel_event=cancel_event,
+            progress=progress,
+        )
+
+    codec = ResultCodec(returns)
+    selected_tools = (*tuple(tools or ()), *resource_tools(resources or {}))
+    execution_id = str(uuid4())
+    selected_instructions = render_instructions(
+        tuple(instructions or ()),
+        execution_id=execution_id,
+    )
+    call_fingerprint = fingerprint(
+        {
+            "task": task,
+            "context": context or {},
+            "workspace": _workspace_identity(workspace),
+            "instructions": selected_instructions,
+            "tools": [
+                {
+                    "type": _qualified_name(tool),
+                    "name": tool.spec.name,
+                    "description": tool.spec.description,
+                    "input_schema": tool.spec.input_schema,
+                }
+                for tool in selected_tools
+            ],
+            "returns": codec.schema(),
+            "model": _model_identity(model),
+        }
+    )
+    call = await journal.begin_async("agent", call_fingerprint)
+    workspace_matches = await _run_sync_async(
+        _workspace_matches,
+        workspace,
+        call.replayed.get("workspace") if call.replayed is not None else None,
+        journal.storage_path,
+    )
+    if call.replayed is not None and not workspace_matches:
+        call = await journal.invalidate_async(call)
+    await _run_sync_async(
+        _raise_if_replay_cancelled,
+        task,
+        cancel_event,
+        workspace,
+        progress,
+    )
+    if call.replayed is not None:
+        recorder = TraceRecorder(progress)
+        recorder.record("execution.started", {"task": task})
+        recorder.record("journal.replayed", {"kind": "agent"})
+        value = codec.decode(call.replayed.get("value"), execution_id=execution_id)
+        artifacts = _decode_artifacts(call.replayed.get("artifacts"), execution_id)
+        recorder.record("result.produced")
+        _record_artifacts(recorder, artifacts)
+        recorder.record("execution.completed")
+        return Execution(
+            id=execution_id,
+            value=value,
+            artifacts=artifacts,
+            trace=recorder.snapshot(),
+            usage=Usage(),
+            status=ExecutionStatus.SUCCEEDED,
+        )
+
+    with journal.operation(call):
+        execution = await _run_agent_live_async(
+            task,
+            model=model,
+            returns=returns,
+            context=context,
+            resources=resources,
+            instructions=instructions,
+            tools=tools,
+            workspace=workspace,
+            limits=limits,
+            cancel_event=cancel_event,
+            progress=progress,
+            journal_replay_ended=call.replay_ended,
+            execution_id=execution_id,
+            rendered_instructions=selected_instructions,
+            selected_tools=selected_tools,
+        )
+    workspace_digest = await _run_sync_async(
+        _workspace_digest,
+        workspace,
+        journal.storage_path,
+    )
+    await journal.complete_async(
+        call,
+        {
+            "value": codec.encode(execution.value),
+            "artifacts": [
+                {"path": str(artifact.path), "operation": artifact.operation}
+                for artifact in execution.artifacts
+            ],
+            "workspace": workspace_digest,
+        },
+    )
+    return execution
+
+
 def _run_agent_live(
     task: str,
     *,
-    model: Model,
+    model: ModelInput,
     returns: type[T],
     context: Mapping[str, Any] | None = None,
-    resources: Mapping[str, Resource] | None = None,
+    resources: Mapping[str, ResourceInput] | None = None,
     instructions: Sequence[InstructionInput] | None = None,
-    tools: Sequence[Tool] | None = None,
+    tools: Sequence[ToolInput] | None = None,
     workspace: WorkspaceHandle | None = None,
     limits: Limits | None = None,
     cancel_event: Event | None = None,
@@ -172,8 +336,285 @@ def _run_agent_live(
     journal_replay_ended: bool = False,
     execution_id: str | None = None,
     rendered_instructions: Sequence[str] | None = None,
-    selected_tools: Sequence[Tool] | None = None,
+    selected_tools: Sequence[ToolInput] | None = None,
 ) -> Execution[T]:
+    return _drive_sync(
+        _execution_flow(
+            task,
+            model=model,
+            returns=returns,
+            context=context,
+            resources=resources,
+            instructions=instructions,
+            tools=tools,
+            workspace=workspace,
+            limits=limits,
+            cancel_event=cancel_event,
+            progress=progress,
+            journal_replay_ended=journal_replay_ended,
+            execution_id=execution_id,
+            rendered_instructions=rendered_instructions,
+            selected_tools=selected_tools,
+        )
+    )
+
+
+async def _run_agent_live_async(
+    task: str,
+    *,
+    model: ModelInput,
+    returns: type[T],
+    context: Mapping[str, Any] | None = None,
+    resources: Mapping[str, ResourceInput] | None = None,
+    instructions: Sequence[InstructionInput] | None = None,
+    tools: Sequence[ToolInput] | None = None,
+    workspace: WorkspaceHandle | None = None,
+    limits: Limits | None = None,
+    cancel_event: Event | None = None,
+    progress: ProgressCallback | None = None,
+    journal_replay_ended: bool = False,
+    execution_id: str | None = None,
+    rendered_instructions: Sequence[str] | None = None,
+    selected_tools: Sequence[ToolInput] | None = None,
+) -> Execution[T]:
+    diagnostics = _FlowDiagnostics()
+    return await _drive_async(
+        _execution_flow(
+            task,
+            model=model,
+            returns=returns,
+            context=context,
+            resources=resources,
+            instructions=instructions,
+            tools=tools,
+            workspace=workspace,
+            limits=limits,
+            cancel_event=cancel_event,
+            progress=progress,
+            journal_replay_ended=journal_replay_ended,
+            execution_id=execution_id,
+            rendered_instructions=rendered_instructions,
+            selected_tools=selected_tools,
+            diagnostics=diagnostics,
+        ),
+        diagnostics,
+    )
+
+
+def _drive_sync(flow: Generator[_Effect, object, Execution[T]]) -> Execution[T]:
+    async_runner: asyncio.Runner | None = None
+    try:
+        effect = next(flow)
+        while True:
+            try:
+                if isinstance(effect, _ModelEffect):
+                    respond = getattr(effect.model, "respond", None)
+                    if callable(respond):
+                        result = cast(Callable[[ModelRequest], object], respond)(effect.request)
+                    else:
+                        respond_async = cast(
+                            Callable[[ModelRequest], Coroutine[Any, Any, object]],
+                            cast(AsyncModel, effect.model).respond_async,
+                        )
+                        async_runner = async_runner or asyncio.Runner()
+                        result = async_runner.run(respond_async(effect.request))
+                else:
+                    invoke = getattr(effect.tool, "invoke", None)
+                    if callable(invoke):
+                        result = cast(
+                            Callable[[Mapping[str, Any], ToolContext], object],
+                            invoke,
+                        )(effect.arguments, effect.context)
+                    else:
+                        invoke_async = cast(
+                            Callable[
+                                [Mapping[str, Any], ToolContext],
+                                Coroutine[Any, Any, object],
+                            ],
+                            cast(AsyncTool, effect.tool).invoke_async,
+                        )
+                        async_runner = async_runner or asyncio.Runner()
+                        result = async_runner.run(invoke_async(effect.arguments, effect.context))
+            except BaseException as error:
+                effect = flow.throw(error)
+            else:
+                effect = flow.send(result)
+    except StopIteration as completed:
+        return cast(Execution[T], completed.value)
+    finally:
+        if async_runner is not None:
+            async_runner.close()
+
+
+async def _drive_async(
+    flow: Generator[_Effect, object, Execution[T]],
+    diagnostics: _FlowDiagnostics,
+) -> Execution[T]:
+    try:
+        completed, value = await _advance_flow_async(next, flow)
+        if completed:
+            return cast(Execution[T], value)
+        effect = cast(_Effect, value)
+        while True:
+            try:
+                result = await _perform_async_effect(effect, diagnostics.deadline)
+            except _WallTimeExpired:
+                flow.close()
+                await _raise_async_wall_time(diagnostics)
+            except BaseException as error:
+                completed, value = await _advance_flow_async(flow.throw, error)
+            else:
+                completed, value = await _advance_flow_async(flow.send, result)
+            if completed:
+                return cast(Execution[T], value)
+            effect = cast(_Effect, value)
+    except asyncio.CancelledError:
+        await _record_async_cancellation(diagnostics)
+        flow.close()
+        raise
+
+
+def _advance_flow(
+    operation: Callable[..., object],
+    *args: object,
+) -> tuple[bool, object]:
+    try:
+        return False, operation(*args)
+    except StopIteration as completed:
+        return True, completed.value
+
+
+async def _advance_flow_async(
+    operation: Callable[..., object],
+    *args: object,
+) -> tuple[bool, object]:
+    return cast(
+        tuple[bool, object],
+        await _run_sync_async(_advance_flow, operation, *args),
+    )
+
+
+async def _perform_async_effect(effect: _Effect, deadline: float | None) -> object:
+    async def perform() -> object:
+        if isinstance(effect, _ModelEffect):
+            return await _respond_async(effect.model, effect.request)
+        return await _invoke_async(
+            effect.tool,
+            effect.arguments,
+            effect.context,
+        )
+
+    if deadline is None:
+        return await perform()
+    timeout = asyncio.timeout(max(deadline - monotonic(), 0))
+    try:
+        async with timeout:
+            return await perform()
+    except TimeoutError as error:
+        if timeout.expired():
+            raise _WallTimeExpired from error
+        raise
+
+
+async def _record_async_cancellation(diagnostics: _FlowDiagnostics) -> None:
+    if (
+        diagnostics.execution_id is None
+        or diagnostics.recorder is None
+        or diagnostics.workspace_snapshot is None
+    ):
+        return
+    artifacts = await _run_sync_async(
+        _current_artifacts,
+        diagnostics.workspace,
+        diagnostics.workspace_snapshot,
+    )
+    _record_artifacts(diagnostics.recorder, artifacts)
+    diagnostics.recorder.record("execution.cancelled", {"boundary": "during_await"})
+
+
+async def _raise_async_wall_time(diagnostics: _FlowDiagnostics) -> Never:
+    if (
+        diagnostics.execution_id is None
+        or diagnostics.recorder is None
+        or diagnostics.workspace_snapshot is None
+    ):
+        raise ModelLimitError("Wall-time limit was exhausted")
+    artifacts = await _run_sync_async(
+        _current_artifacts,
+        diagnostics.workspace,
+        diagnostics.workspace_snapshot,
+    )
+    _record_artifacts(diagnostics.recorder, artifacts)
+    diagnostics.recorder.record(
+        "execution.limit_exhausted",
+        {"limit": "wall_time", "boundary": "during_await"},
+    )
+    raise ModelLimitError(
+        "Wall-time limit was exhausted",
+        execution_id=diagnostics.execution_id,
+        artifacts=tuple(str(artifact.path) for artifact in artifacts),
+        trace=diagnostics.recorder.snapshot(),
+    )
+
+
+async def _respond_async(model: ModelInput, request: ModelRequest) -> object:
+    respond_async = getattr(model, "respond_async", None)
+    if callable(respond_async):
+        return await cast(
+            Callable[[ModelRequest], Awaitable[object]],
+            respond_async,
+        )(request)
+    respond = cast(Callable[[ModelRequest], object], cast(Model, model).respond)
+    return await _run_sync_async(respond, request)
+
+
+async def _invoke_async(
+    tool: ToolInput,
+    arguments: Mapping[str, Any],
+    context: ToolContext,
+) -> object:
+    invoke_async = getattr(tool, "invoke_async", None)
+    if callable(invoke_async):
+        return await cast(
+            Callable[[Mapping[str, Any], ToolContext], Awaitable[object]],
+            invoke_async,
+        )(arguments, context)
+    invoke = cast(
+        Callable[[Mapping[str, Any], ToolContext], object],
+        cast(Tool, tool).invoke,
+    )
+    return await _run_sync_async(invoke, arguments, context)
+
+
+async def _run_sync_async(function: Callable[P, R], *args: P.args, **kwargs: P.kwargs) -> R:
+    task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with suppress(BaseException):
+            await task
+        raise
+
+
+def _execution_flow(
+    task: str,
+    *,
+    model: ModelInput,
+    returns: type[T],
+    context: Mapping[str, Any] | None = None,
+    resources: Mapping[str, ResourceInput] | None = None,
+    instructions: Sequence[InstructionInput] | None = None,
+    tools: Sequence[ToolInput] | None = None,
+    workspace: WorkspaceHandle | None = None,
+    limits: Limits | None = None,
+    cancel_event: Event | None = None,
+    progress: ProgressCallback | None = None,
+    journal_replay_ended: bool = False,
+    execution_id: str | None = None,
+    rendered_instructions: Sequence[str] | None = None,
+    selected_tools: Sequence[ToolInput] | None = None,
+    diagnostics: _FlowDiagnostics | None = None,
+) -> Generator[_Effect, object, Execution[T]]:
     execution_id = execution_id or str(uuid4())
     recorder = TraceRecorder(progress)
     selected_limits = limits or Limits()
@@ -203,6 +644,12 @@ def _run_agent_live(
     tool_calls = 0
     result_rejections = 0
     workspace_snapshot = workspace.snapshot() if workspace is not None else {}
+    if diagnostics is not None:
+        diagnostics.execution_id = execution_id
+        diagnostics.recorder = recorder
+        diagnostics.workspace = workspace
+        diagnostics.workspace_snapshot = workspace_snapshot
+        diagnostics.deadline = deadline
 
     recorder.record("execution.started", {"task": task})
     if journal_replay_ended:
@@ -250,7 +697,7 @@ def _run_agent_live(
         )
         recorder.record("model.requested", {"call": model_calls + 1})
         try:
-            action = model.respond(request)
+            action = yield _ModelEffect(model, request)
         except MalformedToolCall as error:
             model_calls += 1
             _check_execution_boundary(
@@ -400,7 +847,8 @@ def _run_agent_live(
             tool_calls += 1
 
             try:
-                output = tool.invoke(
+                output = yield _ToolEffect(
+                    tool,
                     action.arguments,
                     ToolContext(
                         execution_id=execution_id,
@@ -486,8 +934,8 @@ def _run_agent_live(
     )
 
 
-def _build_tool_registry(tools: Sequence[Tool]) -> dict[str, Tool]:
-    registry: dict[str, Tool] = {}
+def _build_tool_registry(tools: Sequence[ToolInput]) -> dict[str, ToolInput]:
+    registry: dict[str, ToolInput] = {}
     for tool in tools:
         if tool.spec.name == RESULT_TOOL_NAME:
             raise ConfigurationError(f"Reserved tool name: {RESULT_TOOL_NAME}")
@@ -597,7 +1045,7 @@ def _raise_if_replay_cancelled(
     )
 
 
-def _model_identity(model: Model) -> Mapping[str, Any]:
+def _model_identity(model: ModelInput) -> Mapping[str, Any]:
     custom = getattr(model, "journal_config", None)
     if callable(custom):
         return {

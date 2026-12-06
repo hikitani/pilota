@@ -14,6 +14,10 @@ class Model(Protocol):
     def respond(self, request: ModelRequest) -> ModelAction: ...
 
 
+class AsyncModel(Protocol):
+    async def respond_async(self, request: ModelRequest) -> ModelAction: ...
+
+
 class ScriptedModel:
     """Return a predetermined sequence of actions for deterministic tests."""
 
@@ -27,5 +31,8 @@ class ScriptedModel:
             raise ProviderError("ScriptedModel has no actions remaining")
         return self._actions.popleft()
 
+    async def respond_async(self, request: ModelRequest) -> ModelAction:
+        return self.respond(request)
 
-__all__ = ["Model", "ScriptedModel"]
+
+__all__ = ["AsyncModel", "Model", "ScriptedModel"]
