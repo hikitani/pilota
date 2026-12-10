@@ -281,7 +281,8 @@ class Journal:
         self._entered = True
 
     def __exit__(self, *args: object) -> None:
-        self._entered = False
+        with self._lock:
+            self._entered = False
         self._deactivate()
 
     async def __aexit__(self, *args: object) -> None:

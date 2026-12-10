@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from io import StringIO
@@ -546,3 +548,26 @@ def test_completion_after_journal_closes_is_not_persisted(tmp_path: Path) -> Non
     journal.complete(call, {"value": "late"})
 
     assert not journal_path.exists()
+
+
+def test_journal_path_stays_reserved_until_in_flight_write_finishes(tmp_path: Path) -> None:
+    journal_path = tmp_path / "run.jsonl"
+    writing = Event()
+    reopen_errors: list[JournalError] = []
+
+    def in_flight_write() -> None:
+        with journal._lock:
+            writing.set()
+            time.sleep(0.1)
+            try:
+                Journal(journal_path).__enter__()
+            except JournalError as error:
+                reopen_errors.append(error)
+
+    with Journal(journal_path) as journal:
+        writer = threading.Thread(target=in_flight_write)
+        writer.start()
+        writing.wait()
+    writer.join()
+
+    assert len(reopen_errors) == 1
