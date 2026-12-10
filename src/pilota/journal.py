@@ -279,11 +279,18 @@ class Journal:
         self._entered = True
 
     def __exit__(self, *args: object) -> None:
+        self._stop_operations()
         self._deactivate()
-        self._entered = False
 
     async def __aexit__(self, *args: object) -> None:
-        self.__exit__(*args)
+        try:
+            await run_in_thread(self._stop_operations)
+        finally:
+            self._deactivate()
+
+    def _stop_operations(self) -> None:
+        with self._lock:
+            self._entered = False
 
     def _deactivate(self) -> None:
         global _sync_active_journal
@@ -352,7 +359,11 @@ class Journal:
         """Persist a fully successful operation."""
 
         with self._lock:
-            if call.replayed is not None or call.sequence in self._sensitive_sequences:
+            if (
+                not self._entered
+                or call.replayed is not None
+                or call.sequence in self._sensitive_sequences
+            ):
                 return
             record = _Record(
                 sequence=call.sequence,

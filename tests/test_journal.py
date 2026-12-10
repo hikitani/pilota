@@ -536,3 +536,13 @@ def test_live_result_survives_sibling_divergence(tmp_path: Path) -> None:
         third = journal.begin("agent", fingerprint({"name": "third"}))
         assert second.replayed == {"value": "second"}
         assert third.replayed is None
+
+
+def test_completion_after_journal_closes_is_not_persisted(tmp_path: Path) -> None:
+    journal_path = tmp_path / "run.jsonl"
+    with Journal(journal_path) as journal:
+        call = journal.begin("agent", fingerprint({"name": "late"}))
+
+    journal.complete(call, {"value": "late"})
+
+    assert not journal_path.exists()
