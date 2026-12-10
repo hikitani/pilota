@@ -281,18 +281,11 @@ class Journal:
         self._entered = True
 
     def __exit__(self, *args: object) -> None:
-        self._stop_operations()
+        self._entered = False
         self._deactivate()
 
     async def __aexit__(self, *args: object) -> None:
-        try:
-            await run_in_thread(self._stop_operations)
-        finally:
-            self._deactivate()
-
-    def _stop_operations(self) -> None:
-        with self._lock:
-            self._entered = False
+        self.__exit__(*args)
 
     def _deactivate(self) -> None:
         global _sync_active_journal
