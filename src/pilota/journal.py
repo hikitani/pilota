@@ -382,9 +382,10 @@ class Journal:
         """Discard a replayed record when its external state is unavailable."""
 
         with self._lock:
-            if call.replayed is None or call.generation != self._generation:
+            if call.replayed is None:
                 return call
             self._matched = [record for record in self._matched if record.sequence != call.sequence]
+            self._completed.pop(call.sequence, None)
             self._diverge()
             return _JournalCall(
                 sequence=call.sequence,

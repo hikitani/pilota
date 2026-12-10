@@ -25,6 +25,7 @@ from pilota import (
     run_agent,
 )
 from pilota.errors import ExecutionCancelled, JournalError, ProviderError
+from pilota.journal import fingerprint
 from pilota.models import ModelRequest
 
 
@@ -487,3 +488,29 @@ def test_parallel_agents_can_finish_out_of_order_and_replay_in_call_order(
         assert agent("First", model=first_replay, returns=str) == "first"
         assert agent("Second", model=second_replay, returns=str) == "second"
     assert not replay_started.is_set()
+
+
+def _record_agents(journal_path: Path, *names: str) -> None:
+    with Journal(journal_path) as journal:
+        for name in names:
+            journal.complete(journal.begin("agent", fingerprint({"name": name})), {"value": name})
+
+
+def test_each_invalidated_replay_runs_live(tmp_path: Path) -> None:
+    journal_path = tmp_path / "run.jsonl"
+    _record_agents(journal_path, "first", "second")
+
+    with Journal(journal_path) as journal:
+        first = journal.begin("agent", fingerprint({"name": "first"}))
+        second = journal.begin("agent", fingerprint({"name": "second"}))
+        assert first.replayed is not None
+        assert second.replayed is not None
+        journal.invalidate(first)
+        second_live = journal.invalidate(second)
+        assert second_live.replayed is None
+        journal.complete(second_live, {"value": "second again"})
+
+    with Journal(journal_path) as journal:
+        journal.begin("agent", fingerprint({"name": "first"}))
+        second = journal.begin("agent", fingerprint({"name": "second"}))
+        assert second.replayed == {"value": "second again"}
