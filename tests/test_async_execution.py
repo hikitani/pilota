@@ -527,3 +527,22 @@ def test_async_journal_reserves_operations_in_call_order(
         return first.sequence, second.sequence
 
     assert asyncio.run(run()) == (0, 1)
+
+
+def test_new_journal_ignores_parents_of_closed_journal(tmp_path: Path) -> None:
+    async def run() -> int | None:
+        release = asyncio.Event()
+
+        async def later() -> int | None:
+            await release.wait()
+            async with Journal(tmp_path / "second.jsonl") as second:
+                return second.begin("agent", "sha256:child").parent
+
+        async with Journal(tmp_path / "first.jsonl") as first:
+            call = first.begin("agent", "sha256:parent")
+            with first.operation(call):
+                task = asyncio.create_task(later())
+        release.set()
+        return await task
+
+    assert asyncio.run(run()) is None

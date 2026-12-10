@@ -218,6 +218,7 @@ class Journal:
         self._reported_replay_end = False
         self._entered = False
         self._active_token: Token[Journal | None] | None = None
+        self._parent_token: Token[tuple[int, ...]] | None = None
         self._sync_fallback = False
         self._registered_path: Path | None = None
 
@@ -265,6 +266,7 @@ class Journal:
             _open_paths[storage_path] = self
             self._registered_path = storage_path
         self._active_token = _active_journal.set(self)
+        self._parent_token = _parent_stack.set(())
 
     def _load(self) -> None:
         self._records = self._store.load()
@@ -294,6 +296,9 @@ class Journal:
 
     def _deactivate(self) -> None:
         global _sync_active_journal
+        if self._parent_token is not None:
+            _parent_stack.reset(self._parent_token)
+            self._parent_token = None
         if self._active_token is not None:
             _active_journal.reset(self._active_token)
             self._active_token = None
