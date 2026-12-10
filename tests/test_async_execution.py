@@ -482,3 +482,24 @@ def test_repeated_cancellation_waits_for_worker_thread() -> None:
         assert finished.is_set()
 
     asyncio.run(run())
+
+
+def test_task_outliving_journal_runs_without_it(tmp_path: Path) -> None:
+    async def run() -> str:
+        release = asyncio.Event()
+
+        async def later() -> str:
+            await release.wait()
+            return await agent_async(
+                "Build",
+                model=AsyncOnlyModel(FinalResult("done")),
+                returns=str,
+            )
+
+        async with Journal(tmp_path / "run.jsonl"):
+            task = asyncio.create_task(later())
+        release.set()
+        return await task
+
+    assert asyncio.run(run()) == "done"
+    assert not (tmp_path / "run.jsonl").exists()

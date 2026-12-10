@@ -244,7 +244,7 @@ class Journal:
 
     def _activate(self, *, sync_fallback: bool) -> None:
         global _sync_active_journal
-        if _active_journal.get() is not None:
+        if _open_journal(_active_journal.get()) is not None:
             raise JournalError("Only one Journal may be active in an execution context")
         if sync_fallback:
             with _sync_active_lock:
@@ -465,7 +465,13 @@ class _Operation:
 def active_journal() -> Journal | None:
     """Return the active journal for this execution context, if any."""
 
-    return _active_journal.get() or _sync_active_journal
+    return _open_journal(_active_journal.get()) or _open_journal(_sync_active_journal)
+
+
+def _open_journal(journal: Journal | None) -> Journal | None:
+    if journal is None or journal._active_token is None:
+        return None
+    return journal
 
 
 def fingerprint(value: Mapping[str, Any]) -> str:
