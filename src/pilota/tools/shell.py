@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import os
+import signal
 import subprocess
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from typing import Any
 
 from pilota.errors import ConfigurationError, ToolError, ToolTimeoutError
@@ -95,6 +97,7 @@ class Shell:
                 stdin=subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
             )
         except OSError as error:
             raise ToolError(
@@ -108,15 +111,13 @@ class Shell:
                 timeout=self._timeout,
             )
         except TimeoutError as error:
-            process.kill()
-            await process.communicate()
+            await _kill_process_group(process)
             raise ToolTimeoutError(
                 f"Shell command {alias!r} exceeded its {self._timeout:g}s timeout",
                 execution_id=context.execution_id,
             ) from error
         except asyncio.CancelledError:
-            process.kill()
-            await process.communicate()
+            await _kill_process_group(process)
             raise
         return self._result(alias, process.returncode or 0, stdout, stderr)
 
@@ -223,3 +224,12 @@ def _decode_output(value: bytes, *, max_chars: int) -> tuple[str, bool]:
     if len(decoded) <= max_chars:
         return decoded, False
     return decoded[:max_chars], True
+
+
+async def _kill_process_group(process: asyncio.subprocess.Process) -> None:
+    with suppress(ProcessLookupError):
+        if hasattr(os, "killpg"):
+            os.killpg(process.pid, signal.SIGKILL)
+        else:
+            process.kill()
+    await process.communicate()
