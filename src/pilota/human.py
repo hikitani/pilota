@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-import asyncio
 import sys
 from collections.abc import Callable, Mapping
-from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, TextIO, cast
 
+from pilota._threads import run_in_thread
 from pilota.errors import JournalError, ToolError
 from pilota.journal import active_journal, fingerprint
 
@@ -165,13 +164,7 @@ async def ask_human_async(
             ask_async = getattr(human, "ask_async", None)
             if callable(ask_async):
                 return await cast(AsyncHuman, human).ask_async(question)
-            task = asyncio.create_task(asyncio.to_thread(cast(Human, human).ask, question))
-            try:
-                return await asyncio.shield(task)
-            except asyncio.CancelledError:
-                with suppress(BaseException):
-                    await task
-                raise
+            return await run_in_thread(cast(Human, human).ask, question)
         finally:
             _journal_bypass.reset(token)
 

@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from threading import Event
 from time import monotonic
-from typing import Any, Never, ParamSpec, TypeVar, cast
+from typing import Any, Never, TypeVar, cast
 from uuid import uuid4
 
+from pilota._threads import run_in_thread
 from pilota.errors import (
     AgentError,
     ConfigurationError,
@@ -45,8 +45,6 @@ from pilota.tools import AsyncTool, Tool, ToolContext, WorkspaceHandle
 from pilota.tracing import ProgressCallback, TraceRecorder
 
 T = TypeVar("T")
-P = ParamSpec("P")
-R = TypeVar("R")
 ModelInput = Model | AsyncModel
 ToolInput = Tool | AsyncTool
 ResourceInput = Resource | AsyncResource
@@ -250,7 +248,7 @@ async def run_agent_async(
         }
     )
     call = await journal.begin_async("agent", call_fingerprint)
-    workspace_matches = await _run_sync_async(
+    workspace_matches = await run_in_thread(
         _workspace_matches,
         workspace,
         call.replayed.get("workspace") if call.replayed is not None else None,
@@ -258,7 +256,7 @@ async def run_agent_async(
     )
     if call.replayed is not None and not workspace_matches:
         call = await journal.invalidate_async(call)
-    await _run_sync_async(
+    await run_in_thread(
         _raise_if_replay_cancelled,
         task,
         cancel_event,
@@ -301,7 +299,7 @@ async def run_agent_async(
             rendered_instructions=selected_instructions,
             selected_tools=selected_tools,
         )
-    workspace_digest = await _run_sync_async(
+    workspace_digest = await run_in_thread(
         _workspace_digest,
         workspace,
         journal.storage_path,
@@ -490,7 +488,7 @@ async def _advance_flow_async(
 ) -> tuple[bool, object]:
     return cast(
         tuple[bool, object],
-        await _run_sync_async(_advance_flow, operation, *args),
+        await run_in_thread(_advance_flow, operation, *args),
     )
 
 
@@ -523,7 +521,7 @@ async def _record_async_cancellation(diagnostics: _FlowDiagnostics) -> None:
         or diagnostics.workspace_snapshot is None
     ):
         return
-    artifacts = await _run_sync_async(
+    artifacts = await run_in_thread(
         _current_artifacts,
         diagnostics.workspace,
         diagnostics.workspace_snapshot,
@@ -539,7 +537,7 @@ async def _raise_async_wall_time(diagnostics: _FlowDiagnostics) -> Never:
         or diagnostics.workspace_snapshot is None
     ):
         raise ModelLimitError("Wall-time limit was exhausted")
-    artifacts = await _run_sync_async(
+    artifacts = await run_in_thread(
         _current_artifacts,
         diagnostics.workspace,
         diagnostics.workspace_snapshot,
@@ -565,7 +563,7 @@ async def _respond_async(model: ModelInput, request: ModelRequest) -> object:
             respond_async,
         )(request)
     respond = cast(Callable[[ModelRequest], object], cast(Model, model).respond)
-    return await _run_sync_async(respond, request)
+    return await run_in_thread(respond, request)
 
 
 async def _invoke_async(
@@ -583,17 +581,7 @@ async def _invoke_async(
         Callable[[Mapping[str, Any], ToolContext], object],
         cast(Tool, tool).invoke,
     )
-    return await _run_sync_async(invoke, arguments, context)
-
-
-async def _run_sync_async(function: Callable[P, R], *args: P.args, **kwargs: P.kwargs) -> R:
-    task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        with suppress(BaseException):
-            await task
-        raise
+    return await run_in_thread(invoke, arguments, context)
 
 
 def _execution_flow(

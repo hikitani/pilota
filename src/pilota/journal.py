@@ -2,21 +2,21 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from contextlib import suppress
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
-from typing import Any, Protocol, TypeVar
+from typing import Any, Protocol
 from uuid import uuid4
 
 from pydantic_core import to_jsonable_python
 
+from pilota._threads import run_in_thread
 from pilota.errors import JournalError
 
 _FORMAT_VERSION = 1
@@ -26,17 +26,6 @@ _sync_active_lock = Lock()
 _sync_active_journal: Journal | None = None
 _open_paths_lock = Lock()
 _open_paths: dict[Path, Journal] = {}
-R = TypeVar("R")
-
-
-async def _run_journal_io(operation: Callable[[], R]) -> R:
-    task = asyncio.create_task(asyncio.to_thread(operation))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        with suppress(BaseException):
-            await task
-        raise
 
 
 class _JournalStore(Protocol):
@@ -247,7 +236,7 @@ class Journal:
     async def __aenter__(self) -> Journal:
         self._activate(sync_fallback=False)
         try:
-            await _run_journal_io(self._load)
+            await run_in_thread(self._load)
         except BaseException:
             self._deactivate()
             raise
@@ -381,13 +370,13 @@ class Journal:
             self._completed[record.sequence] = record
 
     async def begin_async(self, kind: str, fingerprint: str) -> _JournalCall:
-        return await _run_journal_io(lambda: self.begin(kind, fingerprint))
+        return await run_in_thread(lambda: self.begin(kind, fingerprint))
 
     async def complete_async(self, call: _JournalCall, data: Mapping[str, Any]) -> None:
-        await _run_journal_io(lambda: self.complete(call, data))
+        await run_in_thread(lambda: self.complete(call, data))
 
     async def invalidate_async(self, call: _JournalCall) -> _JournalCall:
-        return await _run_journal_io(lambda: self.invalidate(call))
+        return await run_in_thread(lambda: self.invalidate(call))
 
     def invalidate(self, call: _JournalCall) -> _JournalCall:
         """Discard a replayed record when its external state is unavailable."""

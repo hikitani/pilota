@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import threading
 from collections.abc import Mapping
 from datetime import timedelta
 from pathlib import Path
@@ -24,6 +25,7 @@ from pilota import (
     agent_async,
     run_agent_async,
 )
+from pilota._threads import run_in_thread
 from pilota.errors import JournalError, ModelLimitError
 from pilota.models import ModelAction, ModelRequest, ToolSpec
 from pilota.tools import ToolContext
@@ -454,5 +456,29 @@ def test_same_journal_path_cannot_be_opened_concurrently(tmp_path: Path) -> None
         finally:
             release.set()
             await first
+
+    asyncio.run(run())
+
+
+def test_repeated_cancellation_waits_for_worker_thread() -> None:
+    release = threading.Event()
+    finished = threading.Event()
+
+    def work() -> None:
+        release.wait(timeout=5)
+        finished.set()
+
+    async def run() -> None:
+        task = asyncio.create_task(run_in_thread(work))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert finished.is_set()
 
     asyncio.run(run())
