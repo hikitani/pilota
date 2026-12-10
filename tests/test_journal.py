@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from io import StringIO
@@ -25,6 +27,7 @@ from pilota import (
     run_agent,
 )
 from pilota.errors import ExecutionCancelled, JournalError, ProviderError
+from pilota.journal import fingerprint
 from pilota.models import ModelRequest
 
 
@@ -487,3 +490,84 @@ def test_parallel_agents_can_finish_out_of_order_and_replay_in_call_order(
         assert agent("First", model=first_replay, returns=str) == "first"
         assert agent("Second", model=second_replay, returns=str) == "second"
     assert not replay_started.is_set()
+
+
+def _record_agents(journal_path: Path, *names: str) -> None:
+    with Journal(journal_path) as journal:
+        for name in names:
+            journal.complete(journal.begin("agent", fingerprint({"name": name})), {"value": name})
+
+
+def test_each_invalidated_replay_runs_live(tmp_path: Path) -> None:
+    journal_path = tmp_path / "run.jsonl"
+    _record_agents(journal_path, "first", "second")
+
+    with Journal(journal_path) as journal:
+        first = journal.begin("agent", fingerprint({"name": "first"}))
+        second = journal.begin("agent", fingerprint({"name": "second"}))
+        assert first.replayed is not None
+        assert second.replayed is not None
+        journal.invalidate(first)
+        second_live = journal.invalidate(second)
+        assert second_live.replayed is None
+        journal.complete(second_live, {"value": "second again"})
+
+    with Journal(journal_path) as journal:
+        journal.begin("agent", fingerprint({"name": "first"}))
+        second = journal.begin("agent", fingerprint({"name": "second"}))
+        assert second.replayed == {"value": "second again"}
+
+
+def test_live_result_survives_sibling_divergence(tmp_path: Path) -> None:
+    journal_path = tmp_path / "run.jsonl"
+    _record_agents(journal_path, "first")
+
+    with Journal(journal_path) as journal:
+        replayed = journal.begin("agent", fingerprint({"name": "first"}))
+        live = journal.begin("agent", fingerprint({"name": "second"}))
+        sensitive = journal.begin("agent", fingerprint({"name": "third"}))
+        with journal.operation(sensitive):
+            journal.mark_sensitive()
+        journal.invalidate(replayed)
+        journal.complete(live, {"value": "second"})
+        journal.complete(sensitive, {"value": "third"})
+
+    with Journal(journal_path) as journal:
+        journal.begin("agent", fingerprint({"name": "first"}))
+        second = journal.begin("agent", fingerprint({"name": "second"}))
+        third = journal.begin("agent", fingerprint({"name": "third"}))
+        assert second.replayed == {"value": "second"}
+        assert third.replayed is None
+
+
+def test_completion_after_journal_closes_is_not_persisted(tmp_path: Path) -> None:
+    journal_path = tmp_path / "run.jsonl"
+    with Journal(journal_path) as journal:
+        call = journal.begin("agent", fingerprint({"name": "late"}))
+
+    journal.complete(call, {"value": "late"})
+
+    assert not journal_path.exists()
+
+
+def test_journal_path_stays_reserved_until_in_flight_write_finishes(tmp_path: Path) -> None:
+    journal_path = tmp_path / "run.jsonl"
+    writing = Event()
+    reopen_errors: list[JournalError] = []
+
+    def in_flight_write() -> None:
+        with journal._lock:
+            writing.set()
+            time.sleep(0.1)
+            try:
+                Journal(journal_path).__enter__()
+            except JournalError as error:
+                reopen_errors.append(error)
+
+    with Journal(journal_path) as journal:
+        writer = threading.Thread(target=in_flight_write)
+        writer.start()
+        writing.wait()
+    writer.join()
+
+    assert len(reopen_errors) == 1

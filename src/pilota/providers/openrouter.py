@@ -39,6 +39,7 @@ class OpenRouterModel:
         http_referer: str | None = None,
         app_title: str | None = "Pilota",
         client: httpx.Client | None = None,
+        async_client: httpx.AsyncClient | None = None,
     ) -> None:
         selected_api_key = api_key or os.environ.get("OPENROUTER_API_KEY")
         if not selected_api_key:
@@ -57,8 +58,11 @@ class OpenRouterModel:
         self._base_url = base_url.rstrip("/")
         self._http_referer = http_referer
         self._app_title = app_title
+        self._timeout = timeout
         self._client = client or httpx.Client(timeout=timeout)
         self._owns_client = client is None
+        self._async_client = async_client
+        self._owns_async_client = async_client is None
 
     def journal_config(self) -> Mapping[str, Any]:
         """Return non-secret settings that affect journal replay matching."""
@@ -82,6 +86,48 @@ class OpenRouterModel:
                 execution_id=request.execution_id,
             ) from error
 
+        return self._parse_response(response, request)
+
+    async def respond_async(self, request: ModelRequest) -> ModelAction:
+        if self._async_client is None:
+            self._async_client = httpx.AsyncClient(timeout=self._timeout)
+        try:
+            response = await self._async_client.post(
+                f"{self._base_url}/chat/completions",
+                headers=self._headers(),
+                json=self._payload(request),
+            )
+        except httpx.HTTPError as error:
+            raise ProviderError(
+                f"OpenRouter request failed: {error}",
+                execution_id=request.execution_id,
+            ) from error
+
+        return self._parse_response(response, request)
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    async def aclose(self) -> None:
+        self.close()
+        if self._owns_async_client and self._async_client is not None:
+            await self._async_client.aclose()
+
+    def __enter__(self) -> OpenRouterModel:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    async def __aenter__(self) -> OpenRouterModel:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        await self.aclose()
+
+    @staticmethod
+    def _parse_response(response: httpx.Response, request: ModelRequest) -> ModelAction:
         if not response.is_success:
             raise ProviderError(
                 _error_message(response),
@@ -101,16 +147,6 @@ class OpenRouterModel:
             execution_id=request.execution_id,
             wrapped_result=request.result_schema.get("type") != "object",
         )
-
-    def close(self) -> None:
-        if self._owns_client:
-            self._client.close()
-
-    def __enter__(self) -> OpenRouterModel:
-        return self
-
-    def __exit__(self, *args: object) -> None:
-        self.close()
 
     def _headers(self) -> dict[str, str]:
         headers = {

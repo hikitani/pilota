@@ -1,5 +1,7 @@
+import asyncio
 import json
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -214,6 +216,40 @@ def test_shell_reports_timeout(tmp_path: Path) -> None:
             {"command": "wait"},
             ToolContext(execution_id="test", workspace=workspace),
         )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="process groups are POSIX-only")
+def test_async_shell_timeout_kills_child_processes(tmp_path: Path) -> None:
+    child = "import time; time.sleep(30)"
+    shell = Shell(
+        {
+            "spawn": [
+                sys.executable,
+                "-c",
+                (
+                    "import subprocess, sys, time; "
+                    f"subprocess.Popen([sys.executable, '-c', {child!r}]); "
+                    "time.sleep(30)"
+                ),
+            ]
+        },
+        timeout=0.5,
+    )
+    workspace = DirectoryWorkspace(tmp_path, allow={"execute"})
+    started = time.monotonic()
+
+    with pytest.raises(ToolTimeoutError, match="exceeded"):
+        asyncio.run(
+            asyncio.wait_for(
+                shell.invoke_async(
+                    {"command": "spawn"},
+                    ToolContext(execution_id="test", workspace=workspace),
+                ),
+                timeout=10,
+            )
+        )
+
+    assert time.monotonic() - started < 5
 
 
 def test_shell_rejects_unknown_command_alias(tmp_path: Path) -> None:

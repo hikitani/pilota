@@ -520,8 +520,9 @@ class Execution(Generic[T]):
 ### 8.4 Async execution
 
 ```python
-review = await agent.async_(
+review = await agent_async(
     "Review this implementation",
+    model=model,
     context={"change": change},
     returns=Review,
 )

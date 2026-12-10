@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
+import signal
 import subprocess
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from typing import Any
 
 from pilota.errors import ConfigurationError, ToolError, ToolTimeoutError
@@ -61,6 +64,68 @@ class Shell:
         )
 
     def invoke(self, arguments: Mapping[str, Any], context: ToolContext) -> Any:
+        alias, command, execution_directory = self._prepare(arguments, context)
+        try:
+            completed = subprocess.run(
+                command,
+                cwd=execution_directory,
+                env=self._environment,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                check=False,
+                timeout=self._timeout,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise ToolTimeoutError(
+                f"Shell command {alias!r} exceeded its {self._timeout:g}s timeout",
+                execution_id=context.execution_id,
+            ) from error
+        except OSError as error:
+            raise ToolError(
+                f"Shell command {alias!r} could not start: {error}",
+                execution_id=context.execution_id,
+            ) from error
+        return self._result(alias, completed.returncode, completed.stdout, completed.stderr)
+
+    async def invoke_async(self, arguments: Mapping[str, Any], context: ToolContext) -> Any:
+        alias, command, execution_directory = self._prepare(arguments, context)
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                cwd=execution_directory,
+                env=self._environment,
+                stdin=subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
+        except OSError as error:
+            raise ToolError(
+                f"Shell command {alias!r} could not start: {error}",
+                execution_id=context.execution_id,
+            ) from error
+
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                process.communicate(),
+                timeout=self._timeout,
+            )
+        except TimeoutError as error:
+            await _kill_process_group(process)
+            raise ToolTimeoutError(
+                f"Shell command {alias!r} exceeded its {self._timeout:g}s timeout",
+                execution_id=context.execution_id,
+            ) from error
+        except asyncio.CancelledError:
+            await _kill_process_group(process)
+            raise
+        return self._result(alias, process.returncode or 0, stdout, stderr)
+
+    def _prepare(
+        self,
+        arguments: Mapping[str, Any],
+        context: ToolContext,
+    ) -> tuple[str, tuple[str, ...], os.PathLike[str]]:
         if context.workspace is None:
             raise ConfigurationError("Shell requires a workspace")
         if not isinstance(context.workspace, ProcessWorkspaceHandle):
@@ -91,38 +156,26 @@ class Shell:
         except (OSError, ValueError) as error:
             raise ToolError(str(error), execution_id=context.execution_id) from error
 
-        try:
-            completed = subprocess.run(
-                (*command, *raw_args),
-                cwd=execution_directory,
-                env=self._environment,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                check=False,
-                timeout=self._timeout,
-            )
-        except subprocess.TimeoutExpired as error:
-            raise ToolTimeoutError(
-                f"Shell command {alias!r} exceeded its {self._timeout:g}s timeout",
-                execution_id=context.execution_id,
-            ) from error
-        except OSError as error:
-            raise ToolError(
-                f"Shell command {alias!r} could not start: {error}",
-                execution_id=context.execution_id,
-            ) from error
+        return alias, (*command, *raw_args), execution_directory
 
+    def _result(
+        self,
+        alias: str,
+        return_code: int,
+        stdout_bytes: bytes,
+        stderr_bytes: bytes,
+    ) -> dict[str, Any]:
         stdout, stdout_truncated = _decode_output(
-            completed.stdout,
+            stdout_bytes,
             max_chars=self._max_output_chars,
         )
         stderr, stderr_truncated = _decode_output(
-            completed.stderr,
+            stderr_bytes,
             max_chars=self._max_output_chars,
         )
         return {
             "command": alias,
-            "exit_code": completed.returncode,
+            "exit_code": return_code,
             "stdout": stdout,
             "stderr": stderr,
             "stdout_truncated": stdout_truncated,
@@ -171,3 +224,12 @@ def _decode_output(value: bytes, *, max_chars: int) -> tuple[str, bool]:
     if len(decoded) <= max_chars:
         return decoded, False
     return decoded[:max_chars], True
+
+
+async def _kill_process_group(process: asyncio.subprocess.Process) -> None:
+    with suppress(ProcessLookupError):
+        if hasattr(os, "killpg"):
+            os.killpg(process.pid, signal.SIGKILL)
+        else:
+            process.kill()
+    await process.communicate()

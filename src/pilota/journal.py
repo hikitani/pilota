@@ -7,19 +7,25 @@ import json
 import os
 from collections.abc import Mapping
 from contextlib import suppress
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Lock, local
+from threading import Condition, Lock
 from typing import Any, Protocol
 from uuid import uuid4
 
 from pydantic_core import to_jsonable_python
 
+from pilota._threads import run_in_thread
 from pilota.errors import JournalError
 
 _FORMAT_VERSION = 1
-_active_lock = Lock()
-_active_journal: Journal | None = None
+_active_journal: ContextVar[Journal | None] = ContextVar("pilota_active_journal", default=None)
+_parent_stack: ContextVar[tuple[int, ...]] = ContextVar("pilota_journal_parents", default=())
+_sync_active_lock = Lock()
+_sync_active_journal: Journal | None = None
+_open_paths_lock = Lock()
+_open_paths: dict[Path, Journal] = {}
 
 
 class _JournalStore(Protocol):
@@ -82,7 +88,6 @@ class _JournalCall:
     parent: int | None
     kind: str
     fingerprint: str
-    generation: int
     replayed: Mapping[str, Any] | None = None
     replay_ended: bool = False
 
@@ -190,20 +195,21 @@ class _JsonlStore:
 class Journal:
     """Record successful operations and replay them on a later run.
 
-    Only one journal may be active in a process. Successful agent calls and
-    completed human answers are appended to a JSONL file. Failed operations
-    leave no record and run again on the next invocation.
+    One journal may be active per execution context and storage path.
+    Successful agent calls and completed human answers are appended to a JSONL
+    file. Failed operations leave no record and run again on the next invocation.
     """
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self._store: _JournalStore = _JsonlStore(self.path)
         self._lock = Lock()
-        self._local = local()
+        self._begin_order = Condition()
+        self._next_begin_ticket = 0
+        self._serving_begin_ticket = 0
         self._records: list[_Record] = []
         self._cursor = 0
         self._sequence = 0
-        self._generation = 0
         self._matched: list[_Record] = []
         self._completed: dict[int, _Record] = {}
         self._skipped_parents: set[int] = set()
@@ -211,27 +217,61 @@ class Journal:
         self._replayed_any = False
         self._reported_replay_end = False
         self._entered = False
+        self._active_token: Token[Journal | None] | None = None
+        self._parent_token: Token[tuple[int, ...]] | None = None
+        self._sync_fallback = False
+        self._registered_path: Path | None = None
 
     @property
     def storage_path(self) -> Path:
         return self._store.path if isinstance(self._store, _JsonlStore) else self.path
 
     def __enter__(self) -> Journal:
-        global _active_journal
-        with _active_lock:
-            if _active_journal is not None:
-                raise JournalError("Only one Journal may be active in a process")
-            _active_journal = self
+        self._activate(sync_fallback=True)
         try:
-            self._records = self._store.load()
+            self._load()
         except Exception:
-            with _active_lock:
-                if _active_journal is self:
-                    _active_journal = None
+            self._deactivate()
             raise
+        return self
+
+    async def __aenter__(self) -> Journal:
+        self._activate(sync_fallback=False)
+        try:
+            await run_in_thread(self._load)
+        except BaseException:
+            self._deactivate()
+            raise
+        return self
+
+    def _activate(self, *, sync_fallback: bool) -> None:
+        global _sync_active_journal
+        if _open_journal(_active_journal.get()) is not None:
+            raise JournalError("Only one Journal may be active in an execution context")
+        if sync_fallback:
+            with _sync_active_lock:
+                if _sync_active_journal is not None:
+                    raise JournalError("Only one sync Journal may be active in a process")
+                _sync_active_journal = self
+                self._sync_fallback = True
+        storage_path = self.storage_path.resolve()
+        with _open_paths_lock:
+            if storage_path in _open_paths:
+                if self._sync_fallback:
+                    with _sync_active_lock:
+                        if _sync_active_journal is self:
+                            _sync_active_journal = None
+                    self._sync_fallback = False
+                raise JournalError(f"Journal path is already active: {storage_path}")
+            _open_paths[storage_path] = self
+            self._registered_path = storage_path
+        self._active_token = _active_journal.set(self)
+        self._parent_token = _parent_stack.set(())
+
+    def _load(self) -> None:
+        self._records = self._store.load()
         self._cursor = 0
         self._sequence = 0
-        self._generation = 0
         self._matched = []
         self._completed = {}
         self._skipped_parents = set()
@@ -239,14 +279,33 @@ class Journal:
         self._replayed_any = False
         self._reported_replay_end = False
         self._entered = True
-        return self
 
     def __exit__(self, *args: object) -> None:
-        global _active_journal
-        with _active_lock:
-            if _active_journal is self:
-                _active_journal = None
-        self._entered = False
+        with self._lock:
+            self._entered = False
+        self._deactivate()
+
+    async def __aexit__(self, *args: object) -> None:
+        self.__exit__(*args)
+
+    def _deactivate(self) -> None:
+        global _sync_active_journal
+        if self._parent_token is not None:
+            _parent_stack.reset(self._parent_token)
+            self._parent_token = None
+        if self._active_token is not None:
+            _active_journal.reset(self._active_token)
+            self._active_token = None
+        if self._sync_fallback:
+            with _sync_active_lock:
+                if _sync_active_journal is self:
+                    _sync_active_journal = None
+            self._sync_fallback = False
+        if self._registered_path is not None:
+            with _open_paths_lock:
+                if _open_paths.get(self._registered_path) is self:
+                    del _open_paths[self._registered_path]
+            self._registered_path = None
 
     def begin(self, kind: str, fingerprint: str) -> _JournalCall:
         """Reserve an operation and return a saved result when it matches."""
@@ -291,7 +350,6 @@ class Journal:
                 parent=parent,
                 kind=kind,
                 fingerprint=fingerprint,
-                generation=self._generation,
                 replayed=replayed,
                 replay_ended=replay_ended,
             )
@@ -301,8 +359,8 @@ class Journal:
 
         with self._lock:
             if (
-                call.replayed is not None
-                or call.generation != self._generation
+                not self._entered
+                or call.replayed is not None
                 or call.sequence in self._sensitive_sequences
             ):
                 return
@@ -316,20 +374,43 @@ class Journal:
             self._store.append(record)
             self._completed[record.sequence] = record
 
+    async def begin_async(self, kind: str, fingerprint: str) -> _JournalCall:
+        with self._begin_order:
+            ticket = self._next_begin_ticket
+            self._next_begin_ticket += 1
+
+        def begin_in_call_order() -> _JournalCall:
+            with self._begin_order:
+                self._begin_order.wait_for(lambda: self._serving_begin_ticket == ticket)
+            try:
+                return self.begin(kind, fingerprint)
+            finally:
+                with self._begin_order:
+                    self._serving_begin_ticket += 1
+                    self._begin_order.notify_all()
+
+        return await run_in_thread(begin_in_call_order)
+
+    async def complete_async(self, call: _JournalCall, data: Mapping[str, Any]) -> None:
+        await run_in_thread(lambda: self.complete(call, data))
+
+    async def invalidate_async(self, call: _JournalCall) -> _JournalCall:
+        return await run_in_thread(lambda: self.invalidate(call))
+
     def invalidate(self, call: _JournalCall) -> _JournalCall:
         """Discard a replayed record when its external state is unavailable."""
 
         with self._lock:
-            if call.replayed is None or call.generation != self._generation:
+            if call.replayed is None:
                 return call
             self._matched = [record for record in self._matched if record.sequence != call.sequence]
+            self._completed.pop(call.sequence, None)
             self._diverge()
             return _JournalCall(
                 sequence=call.sequence,
                 parent=call.parent,
                 kind=call.kind,
                 fingerprint=call.fingerprint,
-                generation=self._generation,
                 replay_ended=self._mark_replay_ended(),
             )
 
@@ -337,7 +418,7 @@ class Journal:
         """Prevent all enclosing agent results from being persisted."""
 
         with self._lock:
-            stack = getattr(self._local, "parents", ())
+            stack = _parent_stack.get()
             self._sensitive_sequences.update(stack)
 
     def operation(self, call: _JournalCall) -> _Operation:
@@ -346,18 +427,17 @@ class Journal:
         return _Operation(self, call.sequence)
 
     def _parent_sequence(self) -> int | None:
-        stack = getattr(self._local, "parents", ())
+        stack = _parent_stack.get()
         return stack[-1] if stack else None
 
     def _push_parent(self, sequence: int) -> None:
-        stack = getattr(self._local, "parents", ())
-        self._local.parents = (*stack, sequence)
+        _parent_stack.set((*_parent_stack.get(), sequence))
 
     def _pop_parent(self, sequence: int) -> None:
-        stack = getattr(self._local, "parents", ())
+        stack = _parent_stack.get()
         if not stack or stack[-1] != sequence:
             raise JournalError("Journal operation scopes exited out of order")
-        self._local.parents = stack[:-1]
+        _parent_stack.set(stack[:-1])
 
     def _advance_skipped(self) -> None:
         while self._cursor < len(self._records):
@@ -379,8 +459,6 @@ class Journal:
         self._matched = list(sorted(retained.values(), key=lambda record: record.sequence))
         self._completed = dict(retained)
         self._skipped_parents = set()
-        self._sensitive_sequences = set()
-        self._generation += 1
 
     def _mark_replay_ended(self) -> bool:
         if not self._replayed_any or self._reported_replay_end:
@@ -402,9 +480,15 @@ class _Operation:
 
 
 def active_journal() -> Journal | None:
-    """Return the process-wide active journal, if any."""
+    """Return the active journal for this execution context, if any."""
 
-    return _active_journal
+    return _open_journal(_active_journal.get()) or _open_journal(_sync_active_journal)
+
+
+def _open_journal(journal: Journal | None) -> Journal | None:
+    if journal is None or journal._active_token is None:
+        return None
+    return journal
 
 
 def fingerprint(value: Mapping[str, Any]) -> str:

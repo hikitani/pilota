@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 from pathlib import Path
 from threading import Lock
 from typing import Any
 
 from pilota.errors import PermissionDenied, ToolError
-from pilota.human import Answer, Human, Question, ask_human
+from pilota.human import Answer, AsyncHuman, Human, Question, ask_human, ask_human_async
 from pilota.models import ToolSpec
 from pilota.tools.base import ProcessWorkspaceHandle, ToolContext
 
@@ -16,7 +17,7 @@ from pilota.tools.base import ProcessWorkspaceHandle, ToolContext
 class AskHuman:
     """Expose a bounded question channel to an agent."""
 
-    def __init__(self, human: Human, *, max_questions: int = 5) -> None:
+    def __init__(self, human: Human | AsyncHuman, *, max_questions: int = 5) -> None:
         if max_questions < 0:
             raise ValueError("max_questions cannot be negative")
         self._human = human
@@ -57,32 +58,62 @@ class AskHuman:
 
     def invoke(self, arguments: Mapping[str, Any], context: ToolContext) -> dict[str, Any]:
         question = self._question_from_arguments(arguments, context)
-
-        with self._lock:
-            asked = self._questions_by_execution.get(context.execution_id, 0)
-            if asked >= self._max_questions:
-                answer_data: dict[str, Any] = {
-                    "choices": [],
-                    "text": None,
-                    "delegated": True,
-                    "reason": "question_limit",
-                }
-                context.record("human.answer", answer_data)
-                return {
-                    "choices": [],
-                    "text": None,
-                    "delegated": True,
-                    "note": "Question limit reached; decide yourself.",
-                }
-            self._questions_by_execution[context.execution_id] = asked + 1
+        limited = self._reserve_question(context)
+        if limited is not None:
+            return limited
 
         context.record(
             "human.question",
             {"text": question.text, "options": list(question.options)},
         )
-        answer = ask_human(self._human, question, record=context.record)
+        if callable(getattr(self._human, "ask", None)):
+            answer = ask_human(self._human, question, record=context.record)  # type: ignore[arg-type]
+        else:
+            with asyncio.Runner() as runner:
+                answer = runner.run(ask_human_async(self._human, question, record=context.record))
         if not isinstance(answer, Answer):
             raise ToolError("Human.ask must return an Answer")
+        return self._record_answer(answer, context)
+
+    async def invoke_async(
+        self,
+        arguments: Mapping[str, Any],
+        context: ToolContext,
+    ) -> dict[str, Any]:
+        question = self._question_from_arguments(arguments, context)
+        limited = self._reserve_question(context)
+        if limited is not None:
+            return limited
+
+        context.record(
+            "human.question",
+            {"text": question.text, "options": list(question.options)},
+        )
+        answer = await ask_human_async(self._human, question, record=context.record)
+        return self._record_answer(answer, context)
+
+    def _reserve_question(self, context: ToolContext) -> dict[str, Any] | None:
+        with self._lock:
+            asked = self._questions_by_execution.get(context.execution_id, 0)
+            if asked < self._max_questions:
+                self._questions_by_execution[context.execution_id] = asked + 1
+                return None
+        answer_data: dict[str, Any] = {
+            "choices": [],
+            "text": None,
+            "delegated": True,
+            "reason": "question_limit",
+        }
+        context.record("human.answer", answer_data)
+        return {
+            "choices": [],
+            "text": None,
+            "delegated": True,
+            "note": "Question limit reached; decide yourself.",
+        }
+
+    @staticmethod
+    def _record_answer(answer: Answer, context: ToolContext) -> dict[str, Any]:
         answer_data = {
             "choices": list(answer.choices),
             "text": answer.text,

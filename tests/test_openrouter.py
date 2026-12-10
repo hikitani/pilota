@@ -1,3 +1,4 @@
+import asyncio
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -6,7 +7,7 @@ from typing import Any
 import httpx
 import pytest
 
-from pilota import Editor, InMemoryWorkspace, agent, run_agent
+from pilota import Editor, InMemoryWorkspace, agent, agent_async, run_agent
 from pilota.errors import ConfigurationError, ProviderError
 from pilota.models import ToolSpec
 from pilota.providers.openrouter import OpenRouterModel, _result_parameters, _tool_payload
@@ -121,6 +122,48 @@ def test_openrouter_returns_a_typed_structured_result() -> None:
     assert result == Change(
         summary="Planned response caching",
         files=[Path("src/cache.py")],
+    )
+
+
+def test_openrouter_returns_a_typed_result_asynchronously() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps(
+                                {
+                                    "summary": "Planned asynchronously",
+                                    "files": ["src/async.py"],
+                                }
+                            ),
+                        }
+                    }
+                ]
+            },
+        )
+
+    async def run() -> Change:
+        async with (
+            httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client,
+            OpenRouterModel(
+                "example/model",
+                api_key="test-key",
+                async_client=client,
+            ) as model,
+        ):
+            return await agent_async(
+                "Plan async support",
+                model=model,
+                returns=Change,
+            )
+
+    assert asyncio.run(run()) == Change(
+        summary="Planned asynchronously",
+        files=[Path("src/async.py")],
     )
 
 
