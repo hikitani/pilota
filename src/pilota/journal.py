@@ -88,7 +88,6 @@ class _JournalCall:
     parent: int | None
     kind: str
     fingerprint: str
-    generation: int
     replayed: Mapping[str, Any] | None = None
     replay_ended: bool = False
 
@@ -208,7 +207,6 @@ class Journal:
         self._records: list[_Record] = []
         self._cursor = 0
         self._sequence = 0
-        self._generation = 0
         self._matched: list[_Record] = []
         self._completed: dict[int, _Record] = {}
         self._skipped_parents: set[int] = set()
@@ -269,7 +267,6 @@ class Journal:
         self._records = self._store.load()
         self._cursor = 0
         self._sequence = 0
-        self._generation = 0
         self._matched = []
         self._completed = {}
         self._skipped_parents = set()
@@ -344,7 +341,6 @@ class Journal:
                 parent=parent,
                 kind=kind,
                 fingerprint=fingerprint,
-                generation=self._generation,
                 replayed=replayed,
                 replay_ended=replay_ended,
             )
@@ -353,11 +349,7 @@ class Journal:
         """Persist a fully successful operation."""
 
         with self._lock:
-            if (
-                call.replayed is not None
-                or call.generation != self._generation
-                or call.sequence in self._sensitive_sequences
-            ):
+            if call.replayed is not None or call.sequence in self._sensitive_sequences:
                 return
             record = _Record(
                 sequence=call.sequence,
@@ -392,7 +384,6 @@ class Journal:
                 parent=call.parent,
                 kind=call.kind,
                 fingerprint=call.fingerprint,
-                generation=self._generation,
                 replay_ended=self._mark_replay_ended(),
             )
 
@@ -441,8 +432,6 @@ class Journal:
         self._matched = list(sorted(retained.values(), key=lambda record: record.sequence))
         self._completed = dict(retained)
         self._skipped_parents = set()
-        self._sensitive_sequences = set()
-        self._generation += 1
 
     def _mark_replay_ended(self) -> bool:
         if not self._replayed_any or self._reported_replay_end:

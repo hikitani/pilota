@@ -514,3 +514,25 @@ def test_each_invalidated_replay_runs_live(tmp_path: Path) -> None:
         journal.begin("agent", fingerprint({"name": "first"}))
         second = journal.begin("agent", fingerprint({"name": "second"}))
         assert second.replayed == {"value": "second again"}
+
+
+def test_live_result_survives_sibling_divergence(tmp_path: Path) -> None:
+    journal_path = tmp_path / "run.jsonl"
+    _record_agents(journal_path, "first")
+
+    with Journal(journal_path) as journal:
+        replayed = journal.begin("agent", fingerprint({"name": "first"}))
+        live = journal.begin("agent", fingerprint({"name": "second"}))
+        sensitive = journal.begin("agent", fingerprint({"name": "third"}))
+        with journal.operation(sensitive):
+            journal.mark_sensitive()
+        journal.invalidate(replayed)
+        journal.complete(live, {"value": "second"})
+        journal.complete(sensitive, {"value": "third"})
+
+    with Journal(journal_path) as journal:
+        journal.begin("agent", fingerprint({"name": "first"}))
+        second = journal.begin("agent", fingerprint({"name": "second"}))
+        third = journal.begin("agent", fingerprint({"name": "third"}))
+        assert second.replayed == {"value": "second"}
+        assert third.replayed is None
