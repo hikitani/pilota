@@ -10,7 +10,7 @@ from contextlib import suppress
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Lock
+from threading import Condition, Lock
 from typing import Any, Protocol
 from uuid import uuid4
 
@@ -204,6 +204,9 @@ class Journal:
         self.path = Path(path)
         self._store: _JournalStore = _JsonlStore(self.path)
         self._lock = Lock()
+        self._begin_order = Condition()
+        self._next_begin_ticket = 0
+        self._serving_begin_ticket = 0
         self._records: list[_Record] = []
         self._cursor = 0
         self._sequence = 0
@@ -362,7 +365,21 @@ class Journal:
             self._completed[record.sequence] = record
 
     async def begin_async(self, kind: str, fingerprint: str) -> _JournalCall:
-        return await run_in_thread(lambda: self.begin(kind, fingerprint))
+        with self._begin_order:
+            ticket = self._next_begin_ticket
+            self._next_begin_ticket += 1
+
+        def begin_in_call_order() -> _JournalCall:
+            with self._begin_order:
+                self._begin_order.wait_for(lambda: self._serving_begin_ticket == ticket)
+            try:
+                return self.begin(kind, fingerprint)
+            finally:
+                with self._begin_order:
+                    self._serving_begin_ticket += 1
+                    self._begin_order.notify_all()
+
+        return await run_in_thread(begin_in_call_order)
 
     async def complete_async(self, call: _JournalCall, data: Mapping[str, Any]) -> None:
         await run_in_thread(lambda: self.complete(call, data))

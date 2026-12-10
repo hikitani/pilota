@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
+import time
 from collections.abc import Mapping
 from datetime import timedelta
 from pathlib import Path
@@ -503,3 +504,26 @@ def test_task_outliving_journal_runs_without_it(tmp_path: Path) -> None:
 
     assert asyncio.run(run()) == "done"
     assert not (tmp_path / "run.jsonl").exists()
+
+
+def test_async_journal_reserves_operations_in_call_order(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> tuple[int, int]:
+        async with Journal(tmp_path / "run.jsonl") as journal:
+            begin = journal.begin
+
+            def delayed_begin(kind: str, fingerprint: str) -> Any:
+                if kind == "first":
+                    time.sleep(0.1)
+                return begin(kind, fingerprint)
+
+            monkeypatch.setattr(journal, "begin", delayed_begin)
+            first, second = await asyncio.gather(
+                journal.begin_async("first", "sha256:first"),
+                journal.begin_async("second", "sha256:second"),
+            )
+        return first.sequence, second.sequence
+
+    assert asyncio.run(run()) == (0, 1)
